@@ -91,6 +91,7 @@ For this tutorial, we use:
 ```{r connect-workspace-solution, exercise = FALSE}
 Sys.setenv("GOOGLE_PROJECT" = "terra-3d54feb9")
 avworkspace("landmarkanvil2/BiocOWAI")
+learnr::tutorial_options(exercise.lines=20)
 ```
 
 ```{r connect-workspace-check, exercise = FALSE}
