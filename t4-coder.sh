@@ -16,6 +16,25 @@
 #   N_CPU_MOE=28 ./t4-coder.sh start      THINK=0 ./t4-coder.sh start
 #   HARNESS=both ./t4-coder.sh install    TUNE_VALUES="20 22 24 26" ./t4-coder.sh tune
 #
+# `tune`'s default TUNE_VALUES (0 16 20 24 28 32) is sized for the T4/
+# Qwen3.6-35B default; on a different model/card, a candidate that doesn't
+# fit still just reports "failed to load" and gets skipped, so a wide
+# default range is safe to leave as-is, but pass TUNE_VALUES explicitly if
+# you already know a tighter range is more informative for your setup.
+#
+# On a host/container without sudo, set SKIP_APT=1 and/or SKIP_CUDA_TOOLKIT=1
+# -- install skips the corresponding sudo apt-get/dpkg step and instead fails
+# fast with a clear message if the required tools (cmake/git/curl/jq/gcc, or
+# nvcc) aren't already on the box:
+#   SKIP_APT=1 SKIP_CUDA_TOOLKIT=1 ./t4-coder.sh install
+#
+# This script's defaults (model, CUDA_ARCH=75) target a T4 specifically, but
+# every build/serve step is parameterized -- on a different NVIDIA card, run
+# ./gpu-detect.sh first to get the right cuda_arch (strip the "sm_" prefix)
+# and pick a model/quant that fits the card's VRAM, e.g. on a 46 GB A40:
+#   CUDA_ARCH=86 HF_REPO=ggml-org/gpt-oss-20b-GGUF QUANT=MXFP4 \
+#     ALIAS=gpt-oss-20b N_CPU_MOE=0 ./t4-coder.sh install
+#
 # Everything lives under $LLM_HOME (default ~/llm) so it sits on the Terra persistent
 # disk. apt packages may need reinstalling if the cloud environment is recreated;
 # just re-run `install` (it skips finished steps).
@@ -24,10 +43,46 @@
 
 set -euo pipefail
 
+log()  { printf '\033[1;34m[t4-coder]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[t4-coder] WARNING:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[t4-coder] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# CUDA_ARCH is a property of the GPU actually in the box, not a user
+# preference -- unlike ALIAS/N_CPU_MOE it must never be trusted from a saved
+# config.env, since $LLM_HOME may be NFS-shared across hosts with different
+# cards (see ADR 0001: a stale CUDA_ARCH from another host's config.env is
+# exactly the "no kernel image available for execution" crash, just coming
+# from the config file instead of a shared build directory). Auto-detect via
+# nvidia-smi instead, same compute_cap -> arch mapping as gpu-detect.sh.
+detect_cuda_arch() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    warn "nvidia-smi not found; defaulting CUDA_ARCH=75 (T4) -- override with CUDA_ARCH=<n> if wrong."
+    echo 75; return
+  fi
+  local cc
+  cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits 2>/dev/null \
+         | head -1 | tr -d '[:space:]')
+  case "$cc" in
+    7.5) echo 75 ;;   # T4
+    8.0) echo 80 ;;   # A100
+    8.6) echo 86 ;;   # A40/A6000
+    8.9) echo 89 ;;   # L4/L40/RTX 40xx
+    9.0) echo 90 ;;   # H100
+    *)
+      warn "nvidia-smi compute_cap='${cc:-none}' isn't in the known table (75/80/86/89/90);" \
+           "defaulting CUDA_ARCH=75 (T4) -- pass CUDA_ARCH=<n> explicitly for this card."
+      echo 75 ;;
+  esac
+}
+
 LLM_HOME="${LLM_HOME:-$HOME/llm}"
 CONFIG="$LLM_HOME/config.env"
+_CUDA_ARCH_FROM_ENV="${CUDA_ARCH:-}"   # capture a real override before config.env can clobber it
 # shellcheck source=/dev/null
 [[ -f "$CONFIG" ]] && source "$CONFIG"   # written as ": ${VAR:=value}", so env vars win
+# Ignore any CUDA_ARCH an (old or another host's) config.env just set unless it really
+# came from this invocation's own environment -- see detect_cuda_arch's comment above.
+[[ -z "$_CUDA_ARCH_FROM_ENV" ]] && unset CUDA_ARCH
 
 HF_REPO="${HF_REPO:-unsloth/Qwen3.6-35B-A3B-GGUF}"
 QUANT="${QUANT:-UD-Q4_K_XL}"
@@ -38,22 +93,35 @@ N_CPU_MOE="${N_CPU_MOE:-24}"   # leading layers whose MoE experts stay in CPU RA
 HARNESS="${HARNESS:-pi}"       # pi | opencode | both
 THINK="${THINK:-1}"            # 1 = Qwen thinking mode (better plans), 0 = faster, no <think> tokens
 LLAMA_CPP_REF="${LLAMA_CPP_REF:-master}"
+SKIP_APT="${SKIP_APT:-0}"              # 1 = don't sudo apt-get; fail fast if required tools are missing
+SKIP_CUDA_TOOLKIT="${SKIP_CUDA_TOOLKIT:-0}"  # 1 = don't sudo-install cuda-toolkit; fail fast if nvcc is missing
+CUDA_ARCH="${CUDA_ARCH:-$(detect_cuda_arch)}"  # CMAKE_CUDA_ARCHITECTURES value; auto-detected from
+                                # nvidia-smi above unless passed explicitly -- 75=T4, 86=A40/A6000,
+                                # 89=L4/L40, 80=A100, 90=H100
+export GGML_CUDA_PDL="${GGML_CUDA_PDL:-0}"   # Programmatic Dependent Launch only helps Hopper+ (CC
+                                # >= 9.0); none of this project's target cards qualify, and its
+                                # capability-check call has crashed llama.cpp on at least one Ampere
+                                # (A100, CTK 13.1/driver 13.3) box, so it's off by default here
+                                # (strip the "sm_" prefix it reports) for the right value on a new card
 
 SRC="$LLM_HOME/src/llama.cpp"
-BIN="$SRC/build/bin"
+BUILD_DIR="$SRC/build-sm${CUDA_ARCH}"   # arch-specific: $LLM_HOME may be NFS-shared across
+                                        # GPU hosts (e.g. a cluster with a shared $HOME), so a
+                                        # build for one card must never be mistaken for another's
+BIN="$BUILD_DIR/bin"
 MODEL_DIR="$LLM_HOME/models/$(basename "$HF_REPO")"
 LOG_DIR="$LLM_HOME/logs"
 PIDFILE="$LLM_HOME/llama-server.pid"
+RUNFILE="$LLM_HOME/llama-server.running"   # records what the running pid is actually serving
 NODE_DIR="$HOME/.local/node"
 VENV="$LLM_HOME/venv"
-
-log()  { printf '\033[1;34m[t4-coder]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[t4-coder] WARNING:\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[t4-coder] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 save_config() {
   mkdir -p "$LLM_HOME"
   {
+    # CUDA_ARCH deliberately excluded -- it's auto-detected from nvidia-smi each run
+    # (see detect_cuda_arch above), not a saved preference; persisting it would let a
+    # stale value from another host sharing this $LLM_HOME silently override detection.
     for v in HF_REPO QUANT ALIAS PORT CTX N_CPU_MOE HARNESS THINK; do
       printf ': "${%s:=%s}"\n' "$v" "${!v}"
     done
@@ -69,7 +137,8 @@ preflight() {
   command -v nvidia-smi >/dev/null || die "nvidia-smi not found; is the GPU attached to this environment?"
   local gpu; gpu=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -1)
   log "GPU: $gpu"
-  [[ "$gpu" == *T4* ]] || warn "Not a T4; CUDA arch is set to 75 below, change CMAKE_CUDA_ARCHITECTURES if needed."
+  [[ "$gpu" == *T4* || "$CUDA_ARCH" != "75" ]] \
+    || warn "Not a T4 but CUDA_ARCH is still the default (75) -- set CUDA_ARCH to match this card (see gpu-detect.sh's cuda_arch field) or the build will target the wrong architecture."
 
   local ram_gb disk_gb
   ram_gb=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
@@ -89,6 +158,18 @@ find_nvcc() {
 
 # ---------------------------------------------------------------- install steps
 install_apt_deps() {
+  if [[ "$SKIP_APT" == "1" ]]; then
+    log "SKIP_APT=1, not running sudo apt-get; checking required tools are already present…"
+    local missing=() tool
+    for tool in cmake git curl jq python3 gcc g++; do
+      command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    pkg-config --exists libcurl 2>/dev/null || python3 -c "import ctypes; ctypes.CDLL('libcurl.so.4')" >/dev/null 2>&1 \
+      || missing+=("libcurl4(-dev)")
+    (( ${#missing[@]} == 0 )) || die "SKIP_APT=1 but missing: ${missing[*]} -- install these yourself (no sudo apt-get will run) or unset SKIP_APT."
+    log "Required build tools found on PATH; skipping apt."
+    return
+  fi
   log "Installing build dependencies (sudo apt)…"
   sudo apt-get update -qq
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
@@ -100,6 +181,9 @@ ensure_cuda_toolkit() {
   if NVCC=$(find_nvcc); then
     log "nvcc: $NVCC ($("$NVCC" --version | grep -o 'release [0-9.]*'))"
     return
+  fi
+  if [[ "$SKIP_CUDA_TOOLKIT" == "1" ]]; then
+    die "SKIP_CUDA_TOOLKIT=1 but no nvcc found (checked PATH, /usr/local/cuda/bin, /usr/local/cuda-12.8/bin) -- install the CUDA toolkit yourself (no sudo apt-get/dpkg will run) or unset SKIP_CUDA_TOOLKIT."
   fi
   warn "Driver present but no nvcc; installing cuda-toolkit-12-8 from NVIDIA's apt repo."
   . /etc/os-release
@@ -119,22 +203,30 @@ build_llama_cpp() {
     log "Updating llama.cpp…"
     git -C "$SRC" fetch -q --all --tags
   else
+    if [[ -e "$SRC" ]]; then
+      local moved="$SRC.not-llama-cpp.$(date +%s)"
+      warn "$SRC exists but isn't a git checkout (no .git) -- moving it aside to" \
+           "$moved rather than deleting it, since its contents are unexplained, and" \
+           "cloning fresh instead. Inspect/remove $moved by hand once you've confirmed" \
+           "it's safe to."
+      mv "$SRC" "$moved"
+    fi
     log "Cloning llama.cpp…"
     git clone -q https://github.com/ggml-org/llama.cpp "$SRC"
   fi
   git -C "$SRC" checkout -q "$LLAMA_CPP_REF"
   [[ "$LLAMA_CPP_REF" == master ]] && git -C "$SRC" pull -q --ff-only
 
-  log "Building llama.cpp for sm_75 (takes ~10-20 min on a few vCPUs)…"
+  log "Building llama.cpp for sm_${CUDA_ARCH} (takes ~10-20 min on a few vCPUs)…"
   local cuda_bin; cuda_bin=$(dirname "$NVCC")
   export PATH="$cuda_bin:$PATH"
-  cmake -S "$SRC" -B "$SRC/build" \
+  cmake -S "$SRC" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES=75 \
+    -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
     -DCMAKE_CUDA_COMPILER="$NVCC" \
     -DBUILD_SHARED_LIBS=OFF > "$LOG_DIR/cmake.log"
-  cmake --build "$SRC/build" --config Release -j "$(nproc)" \
+  cmake --build "$BUILD_DIR" --config Release -j "$(nproc)" \
     --target llama-server llama-cli llama-bench > "$LOG_DIR/build.log" 2>&1 \
     || die "Build failed; see $LOG_DIR/build.log"
   log "Built: $BIN/llama-server"
@@ -150,7 +242,7 @@ download_model() {
     python3 -m venv "$VENV"
     "$VENV/bin/pip" install -q -U "huggingface_hub[hf_xet]"
   }
-  log "Downloading $HF_REPO ($QUANT, ~22 GB; resumable if interrupted)…"
+  log "Downloading $HF_REPO ($QUANT; resumable if interrupted)…"
   mkdir -p "$MODEL_DIR"
   "$VENV/bin/hf" download "$HF_REPO" --local-dir "$MODEL_DIR" --include "*${QUANT}*"
   [[ -n "$(model_path)" ]] || die "Download finished but no *${QUANT}*.gguf found in $MODEL_DIR"
@@ -276,7 +368,17 @@ wait_healthy() {  # $1 = port, $2 = pid, $3 = timeout seconds
 is_running() { [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
 
 cmd_start() {
-  is_running && { log "Already running (pid $(cat "$PIDFILE"))."; return; }
+  local mp; mp=$(model_path); [[ -n "$mp" ]] || die "Model not found; run install first."
+  if is_running; then
+    local RUNNING_ALIAS="" RUNNING_MODEL=""
+    # shellcheck source=/dev/null
+    [[ -f "$RUNFILE" ]] && source "$RUNFILE"
+    if [[ "$RUNNING_ALIAS" != "$ALIAS" || "$RUNNING_MODEL" != "$mp" ]]; then
+      die "Already running (pid $(cat "$PIDFILE")) but serving alias='${RUNNING_ALIAS:-unknown}' model='${RUNNING_MODEL:-unknown}', not the requested alias='$ALIAS' model='$mp'. Run ./t4-coder.sh stop first, then start again."
+    fi
+    log "Already running (pid $(cat "$PIDFILE")), serving the requested alias='$ALIAS'."
+    return
+  fi
   mkdir -p "$LOG_DIR"
   "$BIN/llama-server" --version >/dev/null 2>&1 \
     || die "llama-server won't run (missing CUDA libs after an environment rebuild?). Re-run: ./t4-coder.sh install"
@@ -285,6 +387,7 @@ cmd_start() {
   setsid nohup "${SERVER_CMD[@]}" > "$LOG_DIR/llama-server.log" 2>&1 < /dev/null &
   echo $! > "$PIDFILE"
   if wait_healthy "$PORT" "$(cat "$PIDFILE")" 600; then
+    printf 'RUNNING_ALIAS=%q\nRUNNING_MODEL=%q\n' "$ALIAS" "$mp" > "$RUNFILE"
     log "Ready: http://127.0.0.1:$PORT/v1  (model id: $ALIAS)"
     nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader | sed 's/^/[t4-coder] VRAM: /'
   else
@@ -294,7 +397,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-  if is_running; then kill "$(cat "$PIDFILE")"; rm -f "$PIDFILE"; log "Stopped."
+  if is_running; then kill "$(cat "$PIDFILE")"; rm -f "$PIDFILE" "$RUNFILE"; log "Stopped."
   else log "Not running."; fi
 }
 
@@ -310,7 +413,7 @@ cmd_status() {
 cmd_tune() {
   is_running && die "Stop the main server first (./t4-coder.sh stop); tuning needs the whole GPU."
   local candidates tport=8191 best="" best_tg=0
-  read -r -a candidates <<<"${TUNE_VALUES:-16 20 24 28 32}"
+  read -r -a candidates <<<"${TUNE_VALUES:-0 16 20 24 28 32}"
   mkdir -p "$LOG_DIR"
   # ~2K-token prompt so prefill speed is measured too; agent loops are prefill-heavy
   local payload
@@ -341,8 +444,14 @@ print(json.dumps({"prompt": "Review this code and suggest improvements:\n" + cod
     fi
   done
   [[ -n "$best" ]] || die "No setting loaded. Try TUNE_VALUES=\"32 36 40\" or CTX=32768."
-  # Step one notch toward CPU from the fastest, to leave VRAM headroom as context fills up
-  N_CPU_MOE=$(( best + 2 ))
+  if (( best == 0 )); then
+    # best already fit fully GPU-resident with room to spare -- no VRAM
+    # pressure to hedge against, so don't step off the fastest setting.
+    N_CPU_MOE=0
+  else
+    # Step one notch toward CPU from the fastest, to leave VRAM headroom as context fills up
+    N_CPU_MOE=$(( best + 2 ))
+  fi
   save_config
   log "Fastest was n-cpu-moe=$best (${best_tg} t/s). Saved N_CPU_MOE=$N_CPU_MOE (+2 for context headroom)."
   log "Next: ./t4-coder.sh start"
