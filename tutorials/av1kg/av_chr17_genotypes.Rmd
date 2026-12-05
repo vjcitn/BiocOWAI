@@ -1,0 +1,559 @@
+---
+title: "Acquiring 1000 Genomes chr17 Genotype Calls from AnVIL"
+output: learnr::tutorial
+runtime: shiny_prerendered
+depend_on:
+  - AnVIL
+  - AnVILGCP
+  - dplyr
+---
+
+```{r, include = FALSE}
+# Setup environment and load packages
+suppressPackageStartupMessages({
+  library(AnVILGCP)
+  library(AnVIL)
+  library(dplyr)
+})
+
+# Set the AnVIL workspace
+Sys.setenv("GOOGLE_PROJECT" = "terra-3d54feb9")
+avworkspace("landmarkanvil2/BiocOWAI")
+```
+
+## Introduction
+
+Welcome to this interactive tutorial on acquiring genotype calls from the
+1000 Genomes Project using the **AnVIL** (Analysis, Visualization, and
+Informatics Lab) cloud computing platform.
+
+In this tutorial, you will learn to:
+
+1. Connect to an AnVIL workspace from R
+2. Explore available data tables
+3. Query for chr17 genotype data across populations
+4. Understand the PLINK/VCF data structure
+5. Access and manipulate genotype calls
+
+The 1000 Genomes Project provides a comprehensive catalog of human genetic
+variation. The data in this workspace includes whole-genome sequencing data
+from 26 populations across 5 super-populations, stored in PLINK format
+(.pgen/.pvar/.psam) with chromosome-specific splits.
+
+### Prerequisites
+
+Before starting, ensure you have the following packages installed:
+
+```{r setup, eval = TRUE, echo = TRUE}
+# Configure exercise checker for learnr
+learnr::tutorial_options(exercise.checker = function(x, name) {
+  if (is.null(x) || identical(x, quote(NULL))) {
+    return(list(message = "Please provide a solution."))
+  }
+  list(message = NULL)
+})
+
+pkgs <- c("AnVIL", "AnVILGCP", "dplyr")
+for (pkg in pkgs) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+    cat("Package", pkg, "is not installed.\n")
+  } else {
+    cat("Package", pkg, "is available.\n")
+  }
+}
+```
+
+## Exercise 1: Connecting to the AnVIL Workspace
+
+In this exercise, you will connect to the AnVIL workspace that contains
+the 1000 Genomes data.
+
+The workspace is identified by its namespace (billing project) and name.
+For this tutorial, we use:
+- **Namespace**: `landmarkanvil2`
+- **Workspace**: `BiocOWAI`
+- **Google Project**: `terra-3d54feb9`
+
+```{r connect-workspace, exercise = TRUE}
+# TODO: Set the GOOGLE_PROJECT environment variable
+# Use Sys.setenv() to set "GOOGLE_PROJECT" = "terra-3d54feb9"
+
+# TODO: Connect to the AnVIL workspace
+# Use avworkspace() with the namespace/name format "namespace/workspace"
+
+# Hint: The workspace is "landmarkanvil2/BiocOWAI"
+```
+
+```{r connect-workspace-hint, exercise = FALSE}
+# Hint: Set the environment variable first, then connect to the workspace
+```
+
+```{r connect-workspace-solution, exercise = FALSE}
+Sys.setenv("GOOGLE_PROJECT" = "terra-3d54feb9")
+avworkspace("landmarkanvil2/BiocOWAI")
+```
+
+```{r connect-workspace-check, exercise = FALSE}
+check_solution <- function(sol) {
+  project <- Sys.getenv("GOOGLE_PROJECT")
+  inherits(sol, "character") && grepl("landmarkanvil2/BiocOWAI", sol)
+}
+```
+
+## Exercise 2: Exploring Available Data Tables
+
+Now that you're connected, let's explore what data tables are available
+in the workspace.
+
+```{r list-tables, exercise = TRUE}
+# TODO: List all available tables in the workspace
+# Use the avtables() function to get a summary of all tables
+
+# Hint: avtables() returns a tibble with table names, counts, and column info
+```
+
+```{r list-tables-hint, exercise = FALSE}
+# Hint: Simply call avtables() to see all available tables
+```
+
+```{r list-tables-solution, exercise = FALSE}
+avtables()
+```
+
+```{r list-tables-check, exercise = FALSE}
+check_solution <- function(sol) {
+  is.data.frame(sol) && nrow(sol) > 0
+}
+```
+
+## Exercise 3: Identifying Genotype Data Tables
+
+The workspace contains many tables. Let's identify which ones contain
+genotype/vcf data for chromosome 17.
+
+```{r identify-genotype-tables, exercise = TRUE}
+# TODO: List all tables and identify which ones might contain genotype data
+# Look for tables with names suggesting: VCF, PLINK, sample, file, chromosome
+
+# Hint: Use avtables() and look at the table names and column descriptions
+# Key tables to look for: plink_file_wide, file_inventory, sample, subject
+```
+
+```{r identify-genotype-tables-hint, exercise = FALSE}
+# Hint: Key tables include:
+# - plink_file_wide: Contains chromosome-specific PLINK file references
+# - file_inventory: Contains file inventory with DRS URIs
+# - sample: Contains sample metadata
+# - subject: Contains subject IDs (HG00xxx, NA1xxxx)
+# - population_descriptor: Contains population labels
+```
+
+```{r identify-genotype-tables-solution, exercise = FALSE}
+# List all tables
+all_tables <- avtables()
+print(all_tables)
+
+# Key tables for genotype data:
+cat("\nKey tables for chr17 genotype analysis:\n")
+cat("- plink_file_wide: chromosome-specific PLINK files\n")
+cat("- file_inventory: file inventory with storage URIs\n")
+cat("- sample: sample metadata\n")
+cat("- subject: subject identifiers (HG00xxx, NA1xxxx)\n")
+cat("- population_descriptor: population labels and countries\n")
+```
+
+```{r identify-genotype-tables-check, exercise = FALSE}
+check_solution <- function(sol) {
+  is.data.frame(sol) && nrow(sol) >= 10
+}
+```
+
+## Exercise 4: Querying for chr17 PLINK Files
+
+The `plink_file_wide` table contains chromosome-specific PLINK file
+references. Let's query for chr17 data.
+
+```{r query-chr17-plink, exercise = TRUE, exercise.lines = 10}
+# TODO: Retrieve the plink_file_wide table and filter for chromosome 17
+# Steps:
+# 1. Use avtable("plink_file_wide") to get the table
+# 2. Filter for rows where chromosome == "17"
+# 3. Display the results
+
+# Hint: Use dplyr::filter() to select rows
+# The chromosome column is named "pfb:chromosome"
+```
+
+```{r query-chr17-plink-hint, exercise = FALSE}
+# Hint: Use avtable("plink_file_wide") to get the table, then filter for chromosome == "17"
+```
+
+```{r query-chr17-plink-solution, exercise = FALSE}
+# Get the plink_file_wide table
+plink_tbl <- avtable("plink_file_wide")
+
+# Filter for chromosome 17
+chr17_plink <- plink_tbl %>%
+  filter(`pfb:chromosome` == "17") %>%
+  select(plink_file_wide_id, `pfb:chromosome`, `pfb:psam`, `pfb:pgen`, `pfb:pvar`)
+
+cat("Number of chr17 PLINK file sets:", nrow(chr17_plink), "\n\n")
+print(chr17_plink)
+```
+
+```{r query-chr17-plink-check, exercise = FALSE}
+check_solution <- function(sol) {
+  is.data.frame(sol) && nrow(sol) > 0 && all(sol[["pfb:chromosome"]] == "17")
+}
+```
+
+## Exercise 5: Understanding the Data Structure
+
+Let's examine the structure of the chr17 data more closely.
+
+```{r understand-structure, exercise = TRUE, exercise.lines = 15}
+# TODO: Explore the chr17 data structure
+# Steps:
+# 1. Get the chr17 plink file sets
+# 2. Look at the unique file types (psam, pgen, pvar)
+# 3. Count how many population-specific datasets exist
+# 4. Examine the DRS URI structure
+
+# Hint: The file references use DRS URIs (drs://drs.anv0:...)
+# Each row represents a chromosome-specific PLINK dataset for a population
+```
+
+```{r understand-structure-hint, exercise = FALSE}
+# Hint: plink_file_wide has columns: plink_file_wide_id, pfb:chromosome,
+#   pfb:psam, pfb:pgen, pfb:pvar. Each row links to .psam, .pgen, .pvar files
+#   via DRS URIs.
+```
+
+```{r understand-structure-solution, exercise = FALSE}
+# Get chr17 data
+plink_tbl <- avtable("plink_file_wide")
+chr17_plink <- plink_tbl %>% filter(`pfb:chromosome` == "17")
+
+cat("=== chr17 PLINK File Structure ===\n\n")
+cat("Total chr17 datasets:", nrow(chr17_plink), "\n\n")
+
+# Show column structure
+cat("Available columns:\n")
+print(names(chr17_plink))
+
+cat("\nSample DRS URI structure:\n")
+print(chr17_plink %>% 
+  select(`pfb:pgen`) %>% 
+  head(3))
+
+cat("\n=== File Type Summary ===\n")
+cat("Each dataset includes:\n")
+cat("- .psam: Sample phenotype/metadata file\n")
+cat("- .pgen: Genotype data (PLINK 2.0 binary format)\n")
+cat("- .pvar: Variant information file\n")
+```
+
+```{r understand-structure-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Exercise 6: Exploring Population Data
+
+The 1000 Genomes data includes samples from multiple populations.
+Let's explore the population structure.
+
+```{r explore-populations, exercise = TRUE, exercise.lines = 15}
+# TODO: Explore the population structure
+# Steps:
+# 1. Get the population_descriptor table
+# 2. Look at unique population labels
+# 3. Cross-reference with subject IDs
+# 4. Understand the super-population structure
+
+# Hint: population_descriptor has columns:
+# - pfb:population_descriptor: population code (e.g., CEU, YRI)
+# - pfb:population_label: descriptive label
+# - pfb:country_of_recruitment: country
+```
+
+```{r explore-populations-hint, exercise = FALSE}
+# Hint: Use avtable("population_descriptor") and distinct() to list unique populations
+```
+
+```{r explore-populations-solution, exercise = FALSE}
+# Get population descriptor table
+pop_tbl <- avtable("population_descriptor")
+
+# Get unique population information
+pop_info <- pop_tbl %>%
+  distinct(`pfb:subject_id`, `pfb:population_descriptor`, 
+           `pfb:population_label`, `pfb:country_of_recruitment`) %>%
+  arrange(`pfb:population_descriptor`)
+
+cat("=== 1000 Genomes Population Structure ===\n\n")
+cat("Total unique populations:", pop_tbl %>% distinct(`pfb:population_descriptor`) %>% nrow(), "\n\n")
+
+# Show population distribution
+pop_counts <- pop_tbl %>%
+  count(`pfb:population_descriptor`, sort = TRUE)
+
+cat("Population counts:\n")
+print(pop_counts)
+```
+
+```{r explore-populations-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Exercise 7: Working with File Inventory
+
+The `file_inventory` table contains detailed file information including
+storage URIs. Let's explore chr17 files here.
+
+```{r file-inventory, exercise = TRUE, exercise.lines = 15}
+# TODO: Query the file_inventory for chr17 genotype files
+# Steps:
+# 1. Get the file_inventory table
+# 2. Filter for files containing "17.pgen" or "17.pvar" (chr17 genotype data)
+# 3. Examine the file URIs and sizes
+# 4. Count files by type
+
+# Hint: The file_inventory_name column contains the file names
+# Use grepl() to filter for chr17 files
+```
+
+```{r file-inventory-hint, exercise = FALSE}
+# Hint: Use grepl("17[.]pgen|17[.]pvar", file_inventory_name) to filter for chr17 files
+```
+
+```{r file-inventory-solution, exercise = FALSE}
+# Get file inventory
+inv_tbl <- avtable("file_inventory")
+
+# Filter for chr17 genotype files
+chr17_inv <- inv_tbl %>%
+  filter(grepl("17[.]pgen|17[.]pvar", `pfb:file_inventory_name`))
+
+cat("=== chr17 Genotype File Inventory ===\n\n")
+cat("Total chr17 genotype files:", nrow(chr17_inv), "\n\n")
+
+# Count by file type
+file_types <- chr17_inv %>%
+  mutate(type = case_when(
+    grepl("17[.]pgen", `pfb:file_inventory_name`) ~ "PGEN (genotype)",
+    grepl("17[.]pvar", `pfb:file_inventory_name`) ~ "PVAR (variant)",
+    TRUE ~ "other"
+  )) %>%
+  count(type)
+
+cat("Files by type:\n")
+print(file_types)
+
+cat("\nSample file URIs:\n")
+print(chr17_inv %>% select(`pfb:file_inventory_name`, `pfb:uri`) %>% head(5))
+```
+
+```{r file-inventory-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Exercise 8: Linking Samples to Genotypes
+
+Let's connect sample IDs to their genotype data.
+
+```{r link-samples, exercise = TRUE, exercise.lines = 15}
+# TODO: Create a mapping between sample IDs and their genotype data
+# Steps:
+# 1. Get the sample table
+# 2. Get the subject table (contains HG00xxx/NA1xxxx IDs)
+# 3. Get the population_descriptor table
+# 4. Create a joined dataset linking samples to populations
+
+# Hint: sample table has sample_id and pfb:subject_id
+# subject table has subject_id (HG00xxx format)
+```
+
+```{r link-samples-hint, exercise = FALSE}
+# Hint: Join sample table with subject table using pfb:subject_id, then join
+#   with population_descriptor to get population labels
+```
+
+```{r link-samples-solution, exercise = FALSE}
+# Get tables
+sample_tbl <- avtable("sample")
+subject_tbl <- avtable("subject")
+pop_tbl <- avtable("population_descriptor")
+
+# Link samples to subjects
+sample_subject <- sample_tbl %>%
+  inner_join(
+    subject_tbl %>% select(subject_id, `pfb:subject_id`),
+    by = c("pfb:subject_id" = "subject_id")
+  )
+
+# Link to population
+sample_pop <- sample_subject %>%
+  inner_join(
+    pop_tbl %>% select(`pfb:subject_id`, `pfb:population_descriptor`, `pfb:population_label`),
+    by = c("pfb:subject_id" = "pfb:subject_id")
+  )
+
+cat("=== Sample-Population Mapping ===\n\n")
+cat("Total samples:", nrow(sample_pop), "\n")
+cat("Unique populations:", sample_pop %>% distinct(`pfb:population_descriptor`) %>% nrow(), "\n\n")
+
+cat("Sample mapping (first 10):\n")
+print(sample_pop %>%
+  select(sample_id, `pfb:subject_id`, `pfb:population_descriptor`, `pfb:population_label`) %>%
+  head(10))
+```
+
+```{r link-samples-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Exercise 9: Understanding DRS URIs
+
+AnVIL uses Data Repository Service (DRS) URIs to reference files.
+Let's understand how to work with these.
+
+```{r understand-drs, exercise = TRUE, exercise.lines = 15}
+# TODO: Explore DRS URI structure
+# Steps:
+# 1. Extract DRS URIs from the chr17 plink data
+# 2. Understand the DRS URI format
+# 3. Note how DRS URIs map to Google Cloud Storage (gs://) URIs
+# 4. Understand how to access files via DRS
+
+# Hint: DRS URIs look like: drs://drs.anv0:v2_<uuid>
+# They resolve to gs://<bucket>/<path> within AnVIL
+```
+
+```{r understand-drs-hint, exercise = FALSE}
+# Hint: DRS URIs (drs://drs.anv0:v2_<uuid>) resolve to gs:// URIs in AnVIL.
+#   Use gsutil_*() functions for GCS operations within the compute environment.
+```
+
+```{r understand-drs-solution, exercise = FALSE}
+# Get chr17 plink data
+plink_tbl <- avtable("plink_file_wide")
+chr17_plink <- plink_tbl %>% filter(`pfb:chromosome` == "17")
+
+cat("=== DRS URI Structure ===\n\n")
+
+# Show DRS URI examples
+cat("DRS URIs in chr17 PLINK data:\n\n")
+
+cat("Sample DRS URIs for .pgen files:\n")
+print(chr17_plink %>%
+  select(plink_file_wide_id, `pfb:pgen`) %>%
+  head(5))
+
+cat("\n=== DRS URI Format ===\n")
+cat("Format: drs://drs.anv0:v2_<uuid>\n")
+cat("\nDRS URIs resolve to:\n")
+cat("  - gs://<bucket>/<path> (Google Cloud Storage)\n")
+cat("  - https://<signed-url> (via drs_access_url for direct access)\n")
+cat("\nWithin AnVIL compute environment:\n")
+cat("  - Use gsutil_*() functions for GCS operations\n")
+cat("  - Use drs_*() functions for DRS resolution\n")
+```
+
+```{r understand-drs-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Exercise 10: Summary and Next Steps
+
+Let's summarize what we've learned and explore next steps.
+
+```{r summary, exercise = TRUE, exercise.lines = 15}
+# TODO: Create a summary of the chr17 genotype data acquisition workflow
+# Steps:
+# 1. Summarize the number of chr17 datasets
+# 2. List the populations available
+# 3. Note the file formats (.pgen, .pvar, .psam)
+# 4. Describe how to access the data
+
+# Hint: Combine information from previous exercises
+```
+
+```{r summary-solution, exercise = FALSE}
+# Summary of chr17 genotype data acquisition
+
+cat("=== 1000 Genomes chr17 Genotype Data Summary ===\n\n")
+
+# Get data
+plink_tbl <- avtable("plink_file_wide")
+chr17_plink <- plink_tbl %>% filter(`pfb:chromosome` == "17")
+
+cat("1. Data Location:\n")
+cat("   - AnVIL Workspace: landmarkanvil2/BiocOWAI\n")
+cat("   - Google Project: terra-3d54feb9\n\n")
+
+cat("2. chr17 Dataset Count:", nrow(chr17_plink), "\n\n")
+
+cat("3. File Formats:\n")
+cat("   - .psam: Sample phenotype/metadata\n")
+cat("   - .pgen: Genotype data (PLINK 2.0)\n")
+cat("   - .pvar: Variant information\n\n")
+
+cat("4. Access Methods:\n")
+cat("   - AnVIL R package: avtable(), avtables()\n")
+cat("   - DRS URIs: drs://drs.anv0:v2_<uuid>\n")
+cat("   - GCS URIs: gs://<bucket>/<path>\n\n")
+
+cat("5. Next Steps for Analysis:\n")
+cat("   - Read PLINK files using PlinkFile or plinkR packages\n")
+cat("   - Convert to VCF using bcftools or PLINK\n")
+cat("   - Use VariantAnnotation for VCF analysis (install if needed)\n")
+cat("   - Apply GenomicRanges for region-based queries\n")
+
+cat("\n=== Workflow Complete ===\n")
+```
+
+```{r summary-check, exercise = FALSE}
+check_solution <- function(sol) {
+  TRUE
+}
+```
+
+## Conclusion
+
+Congratulations! You've completed the tutorial on acquiring chr17 genotype
+calls from the 1000 Genomes Project using AnVIL.
+
+### Key Takeaways
+
+1. **AnVIL Workspace Connection**: Use `avworkspace()` to connect to
+   AnVIL workspaces, with `GOOGLE_PROJECT` environment variable for
+   GCP-based workspaces.
+
+2. **Data Tables**: The `avtables()` function lists available tables,
+   and `avtable("table_name")` retrieves specific tables.
+
+3. **Genotype Data Structure**: 1000 Genomes data is stored in PLINK
+   format with chromosome-specific splits (.pgen/.pvar/.psam files).
+
+4. **DRS URIs**: Files are referenced via DRS URIs that resolve to
+   Google Cloud Storage locations.
+
+5. **Population Structure**: Data includes 26 populations across 5
+   super-populations (AFR, AMR, EAS, EUR, SAS).
+
+### Further Resources
+
+- [AnVIL Documentation](https://bioconductor.org/packages/AnVIL/)
+- [1000 Genomes Project](https://www.internationalgenome.org/)
+- [PLINK 2.0 Documentation](https://www.cog-genomics.org/plink/2.0/)
+- [VariantAnnotation Package](https://bioconductor.org/packages/VariantAnnotation/)
